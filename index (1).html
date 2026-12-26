@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Meme coin bot</title>
+<style>
+:root{--bg:#f3f0fa;--ink:#1e1537;--mute:#635a7e;--rule:#d5cdea;--go:#4b2fc9;--up:#0a7a52;--down:#b3261e;color-scheme:light dark}
+@media(prefers-color-scheme:dark){:root{--bg:#171029;--ink:#efeafd;--mute:#a79dc6;--rule:#35294f;--go:#a995ff;--up:#4ade9c;--down:#ff8a80}}
+body{margin:0 auto;max-width:640px;padding:16px;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+h1{margin:0;font-size:1.7rem}
+h2{font-size:1rem;border-top:1px solid var(--rule);padding-top:14px}
+button,input{font:inherit;padding:8px 12px;border-radius:8px;border:1px solid var(--go);background:transparent;color:var(--ink)}
+#run{background:var(--go);color:var(--bg)}
+.row{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:8px 0;border-bottom:1px solid var(--rule)}
+.mute{color:var(--mute);font-size:.85rem}
+.up{color:var(--up)}.down{color:var(--down)}
+.bar{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}
+label{display:flex;justify-content:space-between;align-items:center;margin:6px 0}
+input{width:110px}
+a{color:var(--go)}
+</style>
+</head>
+<body>
+<h1 id="title">Paper mode</h1>
+<p class="mute" id="status"></p>
+<div class="bar">
+  <button id="run">Start bot</button>
+  <button id="mode">Switch to live</button>
+  <button id="wallet">Connect Phantom</button>
+</div>
+<details><summary>Trading rules</summary><div id="rules"></div></details>
+<h2>Open positions</h2><div id="positions"></div>
+<h2>Coins passing the filters</h2><div id="coins"></div>
+<h2>Activity</h2><p id="pl"></p><div id="log" class="mute"></div>
+
+<script src="https://cdn.jsdelivr.net/npm/@solana/web3.js@1.98.4/lib/index.iife.min.js"></script>
+<script>
+const API = "https://api.jup.ag", SOL = "So11111111111111111111111111111111111111112";
+const RULES = {
+  sol: ["SOL per trade", 0.05], max: ["Most open positions", 3],
+  tp: ["Take profit %", 30], sl: ["Stop loss %", 15],
+  liq: ["Min liquidity $", 50000], cap: ["Max market cap $", 50000000],
+  move: ["Min 5-minute rise %", 3], hold: ["Max top-holder %", 30]
+};
+const $ = id => document.getElementById(id);
+// Token names are written by strangers: always escape them
+const esc = s => String(s).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+const usd = n => "$" + Intl.NumberFormat("en", {notation: "compact"}).format(n);
+const phantom = () => window.phantom?.solana;
+
+let S = {rules: {}, paper: {pos: {}, log: [], pl: 0}, live: {pos: {}, log: [], pl: 0}};
+try { S = {...S, ...JSON.parse(localStorage.getItem("memebot"))}; } catch {}
+const save = () => { try { localStorage.setItem("memebot", JSON.stringify(S)); } catch {} };
+
+let live = false, running = false, busy = false, coins = [], checked = "";
+const cool = {};
+const acct = () => live ? S.live : S.paper;
+const rule = k => Number(S.rules[k] ?? RULES[k][1]);
+
+async function get(path) {
+  const r = await fetch(API + path);
+  if (!r.ok) throw Error(r.status === 429 ? "Rate limited, retrying soon" : "Jupiter error " + r.status);
+  return r.json();
+}
+
+function passes(c) {
+  const a = c.audit || {};
+  return c.id !== SOL && a.mintAuthorityDisabled && a.freezeAuthorityDisabled && !a.isSus
+    && a.topHoldersPercentage <= rule("hold") && c.organicScoreLabel !== "low"
+    && c.liquidity >= rule("liq") && c.mcap <= rule("cap")
+    && c.stats5m?.priceChange >= rule("move") && c.stats1h?.priceChange > 0;
+}
+
+// Real swap: Jupiter builds it, you approve it in Phantom, Jupiter sends it
+async function swap(inputMint, outputMint, amount) {
+  const w = phantom();
+  if (!w?.publicKey) throw Error("Connect Phantom first");
+  const o = await get(`/swap/v2/order?inputMint=${inputMint}&outputMint=${outputMint}&amount=${amount}&taker=${w.publicKey}`);
+  if (!o.transaction) throw Error(o.errorMessage || "No route for this swap");
+  const bytes = Uint8Array.from(atob(o.transaction), c => c.charCodeAt(0));
+  const signed = await w.signTransaction(solanaWeb3.VersionedTransaction.deserialize(bytes));
+  const res = await fetch(API + "/swap/v2/execute", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({signedTransaction: btoa(String.fromCharCode(...signed.serialize())), requestId: o.requestId})
+  });
+  const r = await res.json();
+  if (r.status !== "Success") throw Error((r.error || "Swap failed") + ". Check your Phantom activity");
+  return r;
+}
+
+function note(a, text, sig) {
+  a.log = [{t: Date.now(), text, sig}, ...a.log].slice(0, 100);
+}
+
+async function buy(c) {
+  const a = acct(), real = live;
+  if (!c || busy || a.pos[c.id]) return;
+  busy = true;
+  try {
+    const sol = rule("sol");
+    const r = real ? await swap(SOL, c.id, Math.round(sol * 1e9)) : {};
+    a.pos[c.id] = {symbol: c.symbol, sol, amount: r.totalOutputAmount,
+      price: c.usdPrice, entry: c.usdPrice * (real ? 1 : 1.015)};
+    note(a, `Bought ${c.symbol} with ${sol} SOL`, r.signature);
+  } catch (e) {
+    cool[c.id] = Date.now();
+    note(a, `Buy ${c.symbol}: ${e.message}`);
+  }
+  busy = false;
+  draw();
+}
+
+async function sell(id, why) {
+  const a = acct(), real = live, p = a.pos[id];
+  if (!p || busy) return;
+  busy = true;
+  try {
+    const r = real ? await swap(id, SOL, p.amount) : {};
+    // paper fills lose 1.5% each way to mimic fees and slippage
+    const back = real ? r.totalOutputAmount / 1e9 : p.sol * p.price * 0.985 / p.entry;
+    a.pl += back - p.sol;
+    delete a.pos[id];
+    cool[id] = Date.now();
+    note(a, `Sold ${p.symbol} (${why}) for ${back.toFixed(4)} SOL`, r.signature);
+  } catch (e) {
+    p.wait = Date.now();
+    note(a, `Sell ${p.symbol}: ${e.message}`);
+  }
+  busy = false;
+  draw();
+}
+
+function draw() {
+  const a = acct();
+  $("title").textContent = live ? "Live: real SOL" : "Paper mode";
+  $("run").textContent = running ? "Stop bot" : "Start bot";
+  $("mode").textContent = live ? "Switch to paper" : "Switch to live";
+  $("status").textContent = (running ? "Bot running" : "Bot stopped") + (checked && ", checked " + checked);
+  const link = id => `<a href="https://jup.ag/tokens/${esc(id)}" target="_blank" rel="noopener">chart</a>`;
+  $("positions").innerHTML = Object.entries(a.pos).map(([id, p]) => {
+    const g = (p.price / p.entry - 1) * 100;
+    return `<div class="row"><div><b>${esc(p.symbol)}</b> <span class="${g >= 0 ? "up" : "down"}">${g.toFixed(1)}%</span>
+      <div class="mute">${p.sol} SOL, ${link(id)}</div></div>
+      <div><button data-sell="${esc(id)}">Sell</button> <button data-drop="${esc(id)}">Remove</button></div></div>`;
+  }).join("") || '<p class="mute">Nothing open.</p>';
+  $("coins").innerHTML = coins.slice(0, 10).map(c => `<div class="row"><div><b>${esc(c.symbol)}</b>
+      <span class="up">+${c.stats5m.priceChange.toFixed(1)}% in 5 min</span>
+      <div class="mute">Liquidity ${usd(c.liquidity)}, market cap ${usd(c.mcap)}, ${link(c.id)}</div></div>
+      <button data-buy="${esc(c.id)}">Buy</button></div>`).join("")
+    || '<p class="mute">No coin passes right now.</p>';
+  $("pl").textContent = `Closed trades: ${a.pl >= 0 ? "+" : ""}${a.pl.toFixed(4)} SOL`;
+  $("log").innerHTML = a.log.slice(0, 30).map(l => `<p>${new Date(l.t).toLocaleTimeString()}: ${esc(l.text)}
+    ${l.sig ? `<a href="https://solscan.io/tx/${esc(l.sig)}" target="_blank" rel="noopener">receipt</a>` : ""}</p>`).join("");
+  save();
+}
+
+async function tick() {
+  try {
+    coins = (await get("/tokens/v2/toptrending/1h?limit=100")).filter(passes);
+    const a = acct(), ids = Object.keys(a.pos);
+    if (ids.length) {
+      for (const t of await get("/tokens/v2/search?query=" + ids.join(",")))
+        if (a.pos[t.id] && t.usdPrice) a.pos[t.id].price = t.usdPrice;
+    }
+    checked = new Date().toLocaleTimeString();
+    draw();
+    for (const [id, p] of Object.entries(acct().pos)) {
+      const g = (p.price / p.entry - 1) * 100;
+      if (running && (g >= rule("tp") || g <= -rule("sl")) && !(Date.now() - p.wait < 60000))
+        await sell(id, g > 0 ? "take profit" : "stop loss");
+    }
+    const next = coins.find(c => !acct().pos[c.id] && !(Date.now() - cool[c.id] < 3600000));
+    if (running && Object.keys(acct().pos).length < rule("max")) await buy(next);
+  } catch (e) {
+    $("status").textContent = e.message;
+  }
+}
+
+$("rules").innerHTML = Object.entries(RULES).map(([k, [name]]) =>
+  `<label>${name}<input type="number" step="any" data-rule="${k}" value="${rule(k)}"></label>`).join("");
+$("rules").onchange = e => { S.rules[e.target.dataset.rule] = e.target.value; save(); };
+$("run").onclick = () => { running = !running; draw(); };
+$("mode").onclick = () => {
+  if (!live && !phantom()?.publicKey) return alert("Connect Phantom first.");
+  if (!live && !confirm("Live mode swaps real SOL. Continue?")) return;
+  live = !live;
+  running = false;
+  draw();
+};
+$("wallet").onclick = async () => {
+  if (!phantom()) {
+    // phone browsers: reopen this page inside the Phantom app
+    location.href = `https://phantom.app/ul/browse/${encodeURIComponent(location.href)}?ref=${encodeURIComponent(location.origin)}`;
+    return;
+  }
+  try {
+    await phantom().connect();
+    $("wallet").textContent = "Connected " + String(phantom().publicKey).slice(0, 4) + "…";
+  } catch {}
+};
+document.addEventListener("click", e => {
+  const d = e.target.dataset;
+  if (d.buy) buy(coins.find(c => c.id === d.buy));
+  if (d.sell) sell(d.sell, "manual");
+  if (d.drop) { delete acct().pos[d.drop]; draw(); }
+});
+
+async function loop() { await tick(); setTimeout(loop, 20000); }
+draw();
+loop();
+</script>
+</body>
+</html>
